@@ -14,16 +14,84 @@ jobs:
       - name: Checkout AcousticDSP
         uses: actions/checkout@v4
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Normalize Windows-flattened filenames
+        run: |
+          python3 - <<'PY'
+          import os, shutil
+          from pathlib import Path
+
+          targets = [
+              "settings.gradle.kts",
+              "build.gradle.kts",
+              "gradle.properties",
+              "app/build.gradle.kts",
+              "app/src/main/AndroidManifest.xml",
+              "app/src/main/aidl/com/acousticdsp/app/shizuku/IAudioControlService.aidl",
+              "scripts/generate_effetune_catalog.py",
+              "app/src/main/cpp/CMakeLists.txt",
+              "app/src/main/cpp/OboeDspEngine.h",
+              "app/src/main/cpp/OboeDspEngine.cpp",
+              "app/src/main/cpp/acoustic_dsp_jni.cpp",
+              "app/src/main/java/com/acousticdsp/app/dsp/NativeDspBridge.kt",
+              "app/src/main/java/com/acousticdsp/app/model/DspModels.kt",
+              "app/src/main/java/com/acousticdsp/app/dsp/EffeTuneLocalization.kt",
+              "app/src/main/java/com/acousticdsp/app/dsp/BiquadResponseMath.kt",
+              "app/src/main/java/com/acousticdsp/app/data/StockPresets.kt",
+              "app/src/main/java/com/acousticdsp/app/data/EqualizerApoParser.kt",
+              "app/src/main/java/com/acousticdsp/app/shizuku/AudioControlUserService.kt",
+              "app/src/main/java/com/acousticdsp/app/shizuku/ShizukuAudioController.kt",
+              "app/src/main/java/com/acousticdsp/app/service/DspForegroundService.kt",
+              "app/src/main/java/com/acousticdsp/app/service/DspTileService.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/theme/AcousticDspTheme.kt",
+              "app/src/main/java/com/acousticdsp/app/DspViewModel.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/components/EqGraphCanvas.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/components/HoldAdjustRow.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/screens/EqScreen.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/screens/FxPipelineScreen.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/screens/FxLibraryScreen.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/screens/SettingsScreen.kt",
+              "app/src/main/java/com/acousticdsp/app/ui/screens/PresetBrowserSheet.kt",
+              "app/src/main/java/com/acousticdsp/app/MainActivity.kt",
+          ]
+
+          missing = []
+          for t in targets:
+              dst = Path(t)
+              if dst.exists():
+                  continue
+              flat = t.replace("/", "")
+              candidates = [Path(flat), Path(flat + ".txt"), Path(t + ".txt")]
+              if "/" in t:
+                  base = dst.name
+                  if base not in ("build.gradle.kts", "CMakeLists.txt"):
+                      candidates.extend([Path(base), Path(base + ".txt")])
+              src = next((c for c in candidates if c.exists()), None)
+              if src is None:
+                  missing.append(t)
+                  continue
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              text = src.read_text(encoding="utf-8-sig", errors="replace")
+              dst.write_text(text, encoding="utf-8")
+              src.unlink()
+              print(f"Moved {src} -> {dst}")
+
+          if missing:
+              print("MISSING FILES:")
+              for m in missing:
+                  print(" -", m)
+              raise SystemExit(1)
+          PY
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Install Android SDK, NDK 28.2 & CMake 3.31
         run: |
@@ -31,11 +99,6 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $SDK_ROOT"
-            exit 1
-          fi
-          echo "Using $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.31.6"
 
