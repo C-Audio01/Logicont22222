@@ -22,7 +22,6 @@ jobs:
       - name: Normalize Windows-flattened filenames
         run: |
           python3 - <<'PY'
-          import os, shutil
           from pathlib import Path
 
           targets = [
@@ -32,7 +31,6 @@ jobs:
               "app/build.gradle.kts",
               "app/src/main/AndroidManifest.xml",
               "app/src/main/aidl/com/acousticdsp/app/shizuku/IAudioControlService.aidl",
-              "scripts/generate_effetune_catalog.py",
               "app/src/main/cpp/CMakeLists.txt",
               "app/src/main/cpp/OboeDspEngine.h",
               "app/src/main/cpp/OboeDspEngine.cpp",
@@ -75,10 +73,15 @@ jobs:
                   missing.append(t)
                   continue
               dst.parent.mkdir(parents=True, exist_ok=True)
-              text = src.read_text(encoding="utf-8-sig", errors="replace")
-              dst.write_text(text, encoding="utf-8")
+              dst.write_text(src.read_text(encoding="utf-8-sig", errors="replace"), encoding="utf-8")
               src.unlink()
               print(f"Moved {src} -> {dst}")
+
+          jni_path = Path("app/src/main/cpp/acoustic_dsp_jni.cpp")
+          if jni_path.exists():
+              jni_txt = jni_path.read_text(encoding="utf-8")
+              if "<cstring>" not in jni_txt:
+                  jni_path.write_text("#include <cstring>\n" + jni_txt, encoding="utf-8")
 
           if missing:
               print("MISSING FILES:")
@@ -109,9 +112,116 @@ jobs:
 
       - name: Generate EffeTune 115-Plugin Catalog
         run: |
-          python3 scripts/generate_effetune_catalog.py \
-            third_party/effetune \
-            app/src/main/java/com/acousticdsp/app/dsp/GeneratedEffeTuneCatalog.kt
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          CATEGORY_MAP = {
+              "analyzer": "Analyzer", "basics": "Basics", "control": "Control",
+              "delay": "Delay", "dynamics": "Dynamics", "eq": "EQ",
+              "lofi": "Lo-Fi", "modulation": "Modulation", "others": "Others",
+              "resonator": "Resonator", "restoration": "Restoration",
+              "reverb": "Reverb", "saturation": "Saturation", "spatial": "Spatial",
+          }
+
+          def kstr(s: str) -> str:
+              return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("$", "\\$") + '"'
+
+          def to_floats(val, count: int, enums, kind: str):
+              def conv(v) -> float:
+                  if kind == "bool":
+                      return 1.0 if bool(v) else 0.0
+                  if kind == "enum" and enums:
+                      if isinstance(v, str) and v in enums:
+                          return float(enums.index(v))
+                  try:
+                      return float(v)
+                  except Exception:
+                      return 0.0
+              if isinstance(val, list):
+                  out = [conv(x) for x in val]
+                  while len(out) < count:
+                      out.append(out[-1] if out else 0.0)
+                  return out[:count]
+              return [conv(0.0 if val is None else val)] * count
+
+          def parse_hdr(gen_dir: Path, plugin_type: str):
+              if not gen_dir.exists():
+                  return 0, None
+              for h in gen_dir.glob("*Params.h"):
+                  txt = h.read_text(encoding="utf-8", errors="ignore")
+                  if re.search(rf"\bstruct\s+{re.escape(plugin_type)}(?:Plugin)?Params\b", txt):
+                      hm = re.search(r"kHash\s*=\s*(0x[0-9a-fA-F]+)u?", txt)
+                      cm = re.search(r"kFloatCount\s*=\s*(\d+)u?", txt)
+                      if hm and cm:
+                          return int(hm.group(1), 16), int(cm.group(1))
+              return 0, None
+
+          dsp_dir = Path("third_party/effetune/dsp")
+          reg_text = re.sub(r"//.*", "", (dsp_dir / "registry.inc").read_text(encoding="utf-8"))
+          entries = re.findall(r"EFFETUNE_PLUGIN\(\s*([A-Za-z0-9_]+)\s*,\s*([^)]+?)\s*\)", reg_text)
+          gen_dir = dsp_dir / "generated" / "cpp"
+
+          plugins = []
+          for type_name, rel_dir in entries:
+              rel_dir = rel_dir.strip()
+              cat_label = CATEGORY_MAP.get(rel_dir.split("/")[0], rel_dir.split("/")[0].capitalize())
+              pp = dsp_dir / "plugins" / rel_dir / "params.json"
+              if not pp.exists():
+                  continue
+              data = json.loads(pp.read_text(encoding="utf-8"))
+              fields = []
+              total_floats = 0
+              for f in data.get("fields", []):
+                  name = str(f.get("name") or "")
+                  pub = str(f.get("publicName") or name)
+                  kind = str(f.get("kind") or "float")
+                  cnt = int(f.get("count") or 1)
+                  total_floats += cnt
+                  enums = f.get("values") if kind == "enum" else None
+                  if kind == "enum" and enums:
+                      fmin, fmax, fstep = 0.0, float(max(0, len(enums) - 1)), 1.0
+                  elif kind == "bool":
+                      fmin, fmax, fstep = 0.0, 1.0, 1.0
+                  else:
+                      fmin = float(f["min"]) if f.get("min") is not None else 0.0
+                      fmax = float(f["max"]) if f.get("max") is not None else 1.0
+                      fstep = float(f["step"]) if f.get("step") is not None else 0.01
+                  fields.append({
+                      "name": name, "publicName": pub, "kind": kind, "count": cnt,
+                      "min": fmin, "max": fmax, "step": fstep,
+                      "defaults": to_floats(f.get("default"), cnt, enums, kind),
+                      "enumValues": enums or [], "unit": str(f.get("unit") or ""),
+                  })
+              hh, hf = parse_hdr(gen_dir, type_name)
+              plugins.append({
+                  "typeName": str(data.get("type") or type_name),
+                  "category": cat_label, "relDir": rel_dir,
+                  "paramsHash": hh, "floatCount": hf if hf is not None else total_floats,
+                  "fields": fields,
+              })
+
+          out_kt = Path("app/src/main/java/com/acousticdsp/app/dsp/GeneratedEffeTuneCatalog.kt")
+          out_kt.parent.mkdir(parents=True, exist_ok=True)
+          L = [
+              "// Auto-generated from Frieve-A/effetune. Do not edit.",
+              "package com.acousticdsp.app.dsp", "",
+              "data class EffeTuneFieldSpec(val name: String, val publicName: String, val kind: String, val count: Int, val min: Float, val max: Float, val step: Float, val defaults: List<Float>, val enumValues: List<String>, val unit: String)",
+              "data class EffeTunePluginSpec(val typeName: String, val category: String, val relDir: String, val paramsHash: Long, val floatCount: Int, val fields: List<EffeTuneFieldSpec>)",
+              "", "object GeneratedEffeTuneCatalog {", "    val plugins: List<EffeTunePluginSpec> = listOf(",
+          ]
+          for p in plugins:
+              L.append(f"        EffeTunePluginSpec({kstr(p['typeName'])}, {kstr(p['category'])}, {kstr(p['relDir'])}, 0x{p['paramsHash']:08x}L, {p['floatCount']}, listOf(")
+              for fld in p["fields"]:
+                  defs = ", ".join(f"{x}f" for x in fld["defaults"])
+                  enums = ", ".join(kstr(e) for e in fld["enumValues"])
+                  L.append(f"            EffeTuneFieldSpec({kstr(fld['name'])}, {kstr(fld['publicName'])}, {kstr(fld['kind'])}, {fld['count']}, {fld['min']}f, {fld['max']}f, {fld['step']}f, listOf({defs}), listOf({enums}), {kstr(fld['unit'])}),")
+              L.append("        )),")
+          L.extend(["    )", "}"])
+          out_kt.write_text("\n".join(L) + "\n", encoding="utf-8")
+          print(f"Generated {len(plugins)} EffeTune plugins -> {out_kt}")
+          PY
 
       - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
